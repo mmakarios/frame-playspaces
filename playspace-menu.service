@@ -1,0 +1,13 @@
+[Unit]
+Description=playspace: Rooms tab in the SteamVR dashboard
+PartOf=steamvr.service
+After=steamvr.service
+
+[Service]
+ExecStart=%h/.local/bin/playspace-menu
+Restart=on-failure
+RestartSec=15
+Nice=10
+
+[Install]
+WantedBy=steamvr.service

@@ -1,0 +1,13 @@
+[Unit]
+Description=playspace: keep saved boundary layouts aligned when a boundary is drawn
+PartOf=steamvr.service
+After=steamvr.service
+
+[Service]
+ExecStart=%h/.local/bin/playspace-watch
+Restart=on-failure
+Nice=10
+CPUSchedulingPolicy=idle
+
+[Install]
+WantedBy=steamvr.service

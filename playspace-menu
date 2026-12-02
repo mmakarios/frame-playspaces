@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""playspace-menu: a "Rooms" tab in the SteamVR dashboard for switching boundary layouts.
+
+Kept deliberately light: it renders the menu only when something changes, checks once
+a second whether the dashboard is open, and otherwise sleeps.
+"""
+import ctypes as c
+import html
+import json
+import os
+import re
+import shutil
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+PS = {}
+exec(compile(open(os.path.join(HOME, ".local/bin/playspace")).read(), "playspace", "exec"), PS)
+STORE = PS["STORE"]
+ICON = os.path.join(STORE, ".menu-icon-v7.png")
+
+W = 1024
+ROW_H = 92
+TOP = 150
+FOOT = 90
+MAX_ROWS = 7
+
+# ---------------------------------------------------------------- OpenVR glue
+
+lib = c.CDLL("/usr/lib/libopenvr_api.so")
+lib.VR_InitInternal2.restype = c.c_uint32
+lib.VR_InitInternal2.argtypes = [c.POINTER(c.c_int), c.c_int, c.c_char_p]
+lib.VR_GetGenericInterface.restype = c.c_void_p
+lib.VR_GetGenericInterface.argtypes = [c.c_char_p, c.POINTER(c.c_int)]
+H64 = c.c_uint64
+
+
+class HmdVector2(c.Structure):
+    _fields_ = [("v", c.c_float * 2)]
+
+
+class VREvent(c.Structure):  # openvr.h: #pragma pack(4) on Linux -> 60 bytes, same as natural layout here
+    _fields_ = [("eventType", c.c_uint32), ("device", c.c_uint32), ("age", c.c_float),
+                ("data", c.c_uint8 * 48)]
+
+
+def init():
+    err = c.c_int(0)
+    lib.VR_InitInternal2(c.byref(err), 2, None)  # 2 = VRApplication_Overlay
+    if err.value:
+        sys.exit("OpenVR init failed (%d)" % err.value)
+    t = lib.VR_GetGenericInterface(b"FnTable:IVROverlay_028", c.byref(err))
+    if not t or err.value:
+        sys.exit("IVROverlay_028 unavailable (%d)" % err.value)
+    return c.cast(t, c.POINTER(c.c_void_p))
+
+
+F = init()
+fn = lambda i, res, *args: c.CFUNCTYPE(res, *args)(F[i])
+CreateDashboardOverlay = fn(67, c.c_int, c.c_char_p, c.c_char_p, c.POINTER(H64), c.POINTER(H64))
+FindOverlay = fn(0, c.c_int, c.c_char_p, c.POINTER(H64))
+SetOverlayWidthInMeters = fn(22, c.c_int, H64, c.c_float)
+SetOverlayInputMethod = fn(50, c.c_int, H64, c.c_int)
+SetOverlayMouseScale = fn(52, c.c_int, H64, c.POINTER(HmdVector2))
+SetOverlayRaw = fn(62, c.c_int, H64, c.c_void_p, c.c_uint32, c.c_uint32, c.c_uint32)
+SetOverlayFromFile = fn(63, c.c_int, H64, c.c_char_p)
+PollNextOverlayEvent = fn(48, c.c_bool, H64, c.POINTER(VREvent), c.c_uint32)
+IsDashboardVisible = fn(68, c.c_bool)
+IsActiveDashboardOverlay = fn(69, c.c_bool, H64)
+ShowKeyboardForOverlay = fn(75, c.c_int, H64, c.c_int, c.c_int, c.c_uint32, c.c_char_p, c.c_uint32, c.c_char_p, c.c_uint64)
+GetKeyboardText = fn(76, c.c_uint32, c.c_char_p, c.c_uint32)
+
+EV_MOUSE_UP, EV_SHOWN, EV_QUIT, EV_KB_CLOSED, EV_KB_DONE = 302, 500, 700, 1200, 1202
+
+# ---------------------------------------------------------------- rendering
+
+
+def rasterize(svg, w, h):
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg.encode())
+    loader.close()
+    pb = loader.get_pixbuf()
+    if not pb.get_has_alpha():
+        pb = pb.add_alpha(False, 0, 0, 0)
+    stride = pb.get_rowstride()
+    px = pb.get_pixels()
+    if stride != w * 4:  # pack rows tightly
+        px = b"".join(px[r * stride:r * stride + w * 4] for r in range(h))
+    return px
+
+
+def esc(s):
+    return html.escape(s, quote=True)
+
+
+def text(x, y, s, size=34, color="#e8eef5", weight="normal", anchor="start"):
+    return ('<text x="%d" y="%d" font-family="Adwaita Sans" font-size="%d" font-weight="%s" '
+            'fill="%s" text-anchor="%s">%s</text>' % (x, y, size, weight, color, anchor, esc(s)))
+
+
+def button(x, y, w, h, label, fill="#2a3f55", color="#e8eef5"):
+    return ('<rect x="%d" y="%d" width="%d" height="%d" rx="12" fill="%s"/>' % (x, y, w, h, fill)
+            + text(x + w // 2, y + h // 2 + 10, label, 28, color, anchor="middle"))
+
+
+# ---------------------------------------------------------------- state
+
+
+class Menu:
+    def __init__(self):
+        self.status = ""
+        self.confirm = None  # (layout spec, deadline) awaiting a second Delete tap
+        self.rows = []
+        self.h = 0
+        self.stamp = None
+
+    def load(self):
+        chap = PS["load_chap"]()
+        file_outlines = {str(u["universeID"]): PS["outline"](u["collision_bounds"]) for u in chap.get("universes", [])}
+        rows = []
+        for room in sorted(os.listdir(STORE)) if os.path.isdir(STORE) else []:
+            rdir = os.path.join(STORE, room)
+            if room.startswith(".") or not os.path.isdir(rdir):
+                continue
+            for lay in sorted(os.listdir(rdir)):
+                p = os.path.join(rdir, lay, "layout.json")
+                if not os.path.isfile(p):
+                    continue
+                d = json.load(open(p))
+                uid = str(d.get("universeID"))
+                cur = file_outlines.get(uid)
+                active = cur is not None and PS["same_outline"](PS["outline"](d["universe"]["collision_bounds"]), cur)
+                rows.append({"spec": "%s/%s" % (room, lay), "room": room, "name": d.get("name") or lay,
+                             "active": active, "usable": cur is not None})
+        self.rows = rows[:MAX_ROWS]
+
+    def fingerprint(self):
+        parts = [os.path.getmtime(PS["CHAP"])]
+        for root, dirs, files in os.walk(STORE):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            parts += [(root, os.path.getmtime(root))] + [os.path.getmtime(os.path.join(root, f)) for f in files if f == "layout.json"]
+        return hash(tuple(map(str, parts)))
+
+    def render(self, handle):
+        self.load()
+        n = max(1, len(self.rows))
+        self.h = h = TOP + n * ROW_H + FOOT
+        s = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d">' % (W, h),
+             '<rect width="%d" height="%d" rx="24" fill="#16202b"/>' % (W, h),
+             text(40, 70, "Rooms", 48, weight="bold"),
+             text(40, 115, "Tap a layout to switch. Draw new ones with the normal boundary setup.", 24, "#8fa3b8")]
+        if not self.rows:
+            s.append(text(40, TOP + 55, "No saved layouts yet.", 30, "#8fa3b8"))
+        y = TOP
+        last_room = None
+        for r in self.rows:
+            fill = "#24486b" if r["active"] else "#1d2b3a"
+            s.append('<rect x="24" y="%d" width="%d" height="%d" rx="14" fill="%s"/>' % (y + 6, W - 48, ROW_H - 12, fill))
+            label = r["name"] if r["room"] == last_room or "–" in r["name"] else "%s – %s" % (r["room"], r["name"])
+            last_room = r["room"]
+            color = "#e8eef5" if r["usable"] else "#6b7b8c"
+            s.append(text(56, y + 58, ("● " if r["active"] else "") + label, 32, color,
+                          "bold" if r["active"] else "normal"))
+            pending = self.confirm and self.confirm[0] == r["spec"] and self.confirm[1] > time.time()
+            s.append(button(W - 330, y + 18, 140, ROW_H - 36, "Rename"))
+            s.append(button(W - 176, y + 18, 140, ROW_H - 36, "Sure?" if pending else "Delete",
+                            "#8a2b2b" if pending else "#3a2a2a"))
+            y += ROW_H
+        s.append(text(40, h - 35, self.status, 26, "#f0c060"))
+        s.append("</svg>")
+        px = rasterize("".join(s), W, h)
+        buf = c.create_string_buffer(px, len(px))
+        SetOverlayRaw(handle, buf, W, h, 4)
+        SetOverlayMouseScale(handle, c.byref(HmdVector2((c.c_float * 2)(W, h))))
+        self.stamp = self.fingerprint()
+
+    def hit(self, x, y_gl):
+        y = self.h - y_gl  # GL space: origin bottom-left
+        i = int((y - TOP) // ROW_H)
+        if y < TOP or i >= len(self.rows):
+            return None, None
+        if W - 330 <= x <= W - 190:
+            return self.rows[i], "rename"
+        if W - 176 <= x <= W - 36:
+            return self.rows[i], "delete"
+        return self.rows[i], "apply"
+
+    def apply(self, r):
+        class A: pass
+        a = A(); a.layout = r["spec"]; a.force = False
+        try:
+            PS["cmd_apply"](a)
+            self.status = "Switched to %s. Hold the Steam button to load it." % r["name"]
+        except SystemExit as e:
+            self.status = str(e)[:70]
+
+    def delete(self, r):
+        if self.confirm and self.confirm[0] == r["spec"] and self.confirm[1] > time.time():
+            arch = os.path.join(STORE, ".deleted")
+            os.makedirs(arch, exist_ok=True)
+            shutil.move(os.path.join(STORE, r["spec"]),
+                        os.path.join(arch, r["spec"].replace("/", "-") + time.strftime("-%Y%m%d-%H%M%S")))
+            self.status = "Deleted %s (kept in the archive)." % r["name"]
+            self.confirm = None
+        else:
+            self.confirm = (r["spec"], time.time() + 4)
+            self.status = "Tap Sure? to delete %s." % r["name"]
+
+    def rename(self, r, new_name):
+        new_name = new_name.strip()
+        if not new_name:
+            return
+        p = os.path.join(STORE, r["spec"], "layout.json")
+        d = json.load(open(p))
+        d["name"] = new_name
+        json.dump(d, open(p, "w"), indent=2)
+        self.status = "Renamed to %s." % new_name
+
+
+# Valve's room outline (SVGIcon_Playspace from the SteamVR dashboard) without the person, with
+# two floors stacked above the original floor ("several saved layouts of this room").
+# Native bar icons: ~55px glyph in the button, dashboard icon color #DEE2E5.
+def _rh(cy, hw=9.5, hh=3.9, cx=18):
+    return "M%s %sL%s %sL%s %sL%s %sZ" % (cx - hw, cy, cx, cy - hh, cx + hw, cy, cx, cy + hh)
+
+
+def _occluder(cys):
+    return "".join('<path d="%s" fill="black" stroke="black" stroke-width="4" stroke-linejoin="round"/>' % _rh(cy)
+                   for cy in cys)
+
+
+_PLATE = '<path d="%s" fill="none" stroke="#DEE2E5" stroke-width="2.2" stroke-linejoin="round"/>'
+ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 36 36">'
+    '<g opacity="0.78" transform="translate(6.84 6.84) scale(0.62)">'
+    '<defs>'
+    '<mask id="f" maskUnits="userSpaceOnUse" x="0" y="0" width="36" height="36">'
+    '<rect width="36" height="36" fill="white"/>' + _occluder([21.6, 15.4]) + '</mask>'
+    '<mask id="p" maskUnits="userSpaceOnUse" x="0" y="0" width="36" height="36">'
+    '<rect width="36" height="36" fill="white"/>' + _occluder([15.4]) + '</mask>'
+    '</defs>'
+    '<path fill="#DEE2E5" fill-rule="evenodd" d="M18 0L35 7.00016V29L18 36L1 29V7.00016L18 0Z'
+    'M4 27.7647V9.76471L18 4L32 9.76471V27.7647L18 33.4L4 27.7647Z"/>'
+    '<g mask="url(#f)">' + _PLATE % "M4 27.7647L18 22.1L32 27.7647" + '</g>'
+    '<g mask="url(#p)">' + _PLATE % _rh(21.6) + '</g>'
+    + _PLATE % _rh(15.4) +
+    '</g></svg>')
+
+
+def make_icon():
+    if os.path.exists(ICON):
+        return
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(ICON_SVG.encode())
+    loader.close()
+    os.makedirs(STORE, exist_ok=True)
+    tmp = ICON + ".tmp.png"
+    loader.get_pixbuf().savev(tmp, "png", [], [])
+    os.replace(tmp, ICON)
+
+
+def main():
+    main_h, thumb_h = H64(0), H64(0)
+    err = CreateDashboardOverlay(b"playspace.rooms", b"Rooms", c.byref(main_h), c.byref(thumb_h))
+    if err:
+        sys.exit("CreateDashboardOverlay failed (%d)" % err)
+    make_icon()
+    err = SetOverlayFromFile(thumb_h, ICON.encode())
+    print("thumbnail %s -> error %d" % (ICON, err), flush=True)
+    SetOverlayWidthInMeters(main_h, 2.0)
+    SetOverlayInputMethod(main_h, 1)
+    menu = Menu()
+    menu.render(main_h)
+    kb_row = None
+    ev = VREvent()
+    last_check = 0.0
+    while True:
+        active = IsDashboardVisible() and IsActiveDashboardOverlay(main_h)
+        dirty = False
+        while PollNextOverlayEvent(main_h, c.byref(ev), c.sizeof(ev)):
+            t = ev.eventType
+            if t == EV_QUIT:
+                return
+            if t == EV_SHOWN:
+                dirty = True
+            elif t == EV_MOUSE_UP:
+                x, y = c.cast(c.byref(ev, 12), c.POINTER(c.c_float * 2)).contents
+                r, what = menu.hit(x, y)
+                if r is None:
+                    continue
+                if what == "apply":
+                    menu.apply(r)
+                elif what == "delete":
+                    menu.delete(r)
+                elif what == "rename":
+                    kb_row = r
+                    ShowKeyboardForOverlay(main_h, 0, 0, 0, b"Layout name", 48, r["name"].encode(), 0)
+                dirty = True
+            elif t == EV_KB_DONE and kb_row:
+                buf = c.create_string_buffer(256)
+                GetKeyboardText(buf, 256)
+                menu.rename(kb_row, buf.value.decode(errors="replace"))
+                kb_row = None
+                dirty = True
+            elif t == EV_KB_CLOSED:
+                kb_row = None
+        if active and not dirty and time.time() - last_check > 1.0:
+            last_check = time.time()
+            if menu.fingerprint() != menu.stamp:
+                dirty = True  # e.g. the watcher just saved a new layout
+        if menu.confirm and menu.confirm[1] < time.time():
+            menu.confirm = None
+            dirty = True
+        if dirty:
+            menu.render(main_h)
+        time.sleep(0.05 if active else 1.0)
+
+
+if __name__ == "__main__":
+    main()

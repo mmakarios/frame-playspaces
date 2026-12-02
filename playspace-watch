@@ -1,0 +1,14 @@
+#!/bin/sh
+# playspace-watch: sleeps in the kernel until SteamVR writes its log, and only starts
+# `playspace` (Python) on the few events below. Runs as part of steamvr.service.
+LOG="$HOME/.local/share/Steam/logs/vrserver.txt"
+tail -n0 -F "$LOG" 2>/dev/null \
+ | grep --line-buffered -E 'ERoomSetupStep_RoomSetupFull|OnAcceptChaperoneSetup|Restored chaperone universe|Tracking world changed' \
+ | while IFS= read -r line; do
+     case "$line" in
+       *RoomSetupFull*) ev=start ;;
+       *OnAcceptChaperoneSetup*) ev=accept ;;
+       *) ev=session ;;
+     esac
+     "$HOME/.local/bin/playspace" auto "$ev"
+   done
