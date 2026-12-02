@@ -189,13 +189,12 @@ class Menu:
         return self.rows[i], "apply"
 
     def apply(self, r):
-        class A: pass
-        a = A(); a.layout = r["spec"]; a.force = False
-        try:
-            PS["cmd_apply"](a)
-            self.status = "Switched to %s. Hold the Steam button to load it." % r["name"]
-        except SystemExit as e:
-            self.status = str(e)[:70]
+        # separate process: it opens (and closes) its own SteamVR connection
+        import subprocess
+        out = subprocess.run([os.path.join(HOME, ".local/bin/playspace"), "apply", r["spec"]],
+                             capture_output=True, text=True, timeout=20)
+        msg = (out.stdout.strip() or out.stderr.strip() or "done").splitlines()[-1]
+        self.status = (msg[0].upper() + msg[1:])[:80]
 
     def delete(self, r):
         if self.confirm and self.confirm[0] == r["spec"] and self.confirm[1] > time.time():

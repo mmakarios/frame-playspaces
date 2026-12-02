@@ -10,7 +10,7 @@ Usage:
   playspace list
   playspace status
   playspace save <room>/<layout> [--name "Pretty name"]
-  playspace apply <room>/<layout> [--force]
+  playspace apply <room>/<layout> [--force]   (switches immediately if the headset is on)
   playspace snapshot <room>          (before drawing a new layout in Valve's setup)
   playspace capture <room>/<new> [--name ...]   (after drawing; keeps all layouts aligned)
   playspace rename <room>/<layout> <room>/<new> [--name ...]
@@ -146,15 +146,23 @@ class OpenVR:
             raise RuntimeError("ExportLiveToBuffer failed")
         return json.loads(buf.value.decode())
 
-    def reload(self):
-        """IVRChaperone::ReloadInfo; returns the play area size reported afterwards."""
+    def reset_seated_zero_pose(self):
+        """IVRChaperone_004::ResetZeroPose(TrackingUniverseSeated).
+
+        Makes SteamVR re-read chaperone_info.vrchap through the same path as the Steam-button
+        recenter, but only resets the *seated* origin: the standing origin, floor and dashboard
+        stay put. (Verified 2026-12-02: 0 mm placement shift, 0 mm floor change.)
+        Never use ReloadInfo (shifts the play space) or CommitWorkingCopy (zeroes the centre
+        point and floor on the Frame).
+        """
         c = self.c
-        f = self._table(b"FnTable:IVRChaperone_003")
-        # 0 GetCalibrationState, 1 GetPlayAreaSize, 2 GetPlayAreaRect, 3 ReloadInfo
-        c.CFUNCTYPE(None)(f[3])()
-        size = c.CFUNCTYPE(c.c_bool, c.POINTER(c.c_float), c.POINTER(c.c_float))(f[1])
-        x, z = c.c_float(), c.c_float()
-        return (round(x.value, 2), round(z.value, 2)) if size(c.byref(x), c.byref(z)) else None
+        err = c.c_int(0)
+        obj = self.lib.VR_GetGenericInterface(b"IVRChaperone_004", c.byref(err))
+        if not obj or err.value:
+            raise RuntimeError("IVRChaperone_004 unavailable (error %d)" % err.value)
+        # no flat FnTable for _004 in this SteamVR build: call the C++ vtable (OpenVR interfaces have no dtor)
+        vtbl = c.cast(c.cast(obj, c.POINTER(c.c_void_p))[0], c.POINTER(c.c_void_p))
+        c.CFUNCTYPE(None, c.c_void_p, c.c_int)(vtbl[8])(obj, 0)  # 8 = ResetZeroPose, 0 = Seated
 
     def close(self):
         self.lib.VR_ShutdownInternal()
@@ -174,25 +182,29 @@ def live_universe(vr):
 
 
 def cmd_apply(a):
-    """Swap only the outline of the current room in chaperone_info.vrchap.
+    print(apply_layout(a.layout, a.force))
 
-    Never touches standing/seated (Valve's values must stay as written), and
-    does not hot-reload: ReloadInfo skips the driver's per-session alignment and
-    shifts the play space. The change shows after the headset sleeps and wakes
-    (the driver restores the room and re-reads the file) or `steamvr restart`.
+
+def apply_layout(spec, force=False):
+    """Swap only the outline of the room in chaperone_info.vrchap, then (if the headset is
+    awake in that room) make SteamVR load it right away via a seated zero-pose reset.
+
+    Never touches standing/seated in the file (Valve's values must stay as written).
+    Returns a one-line message; raises SystemExit on refusal.
     """
-    with open(os.path.join(layout_dir(a.layout), "layout.json")) as f:
+    with open(os.path.join(layout_dir(spec), "layout.json")) as f:
         lay = json.load(f)
     chap = load_chap()
     uid = current_universe()
-    if uid in (None, DUMMY_UNIVERSE):
+    awake = uid not in (None, DUMMY_UNIVERSE)
+    if not awake:
         uid = str(lay.get("universeID"))  # headset asleep: target the layout's own room
     u = find_universe(chap, uid)
     if u is None:
         sys.exit("room %s has no saved boundary; put the headset on in the room first" % uid)
-    if str(lay.get("universeID")) != str(uid) and not a.force:
+    if str(lay.get("universeID")) != str(uid) and not force:
         sys.exit("%s was drawn in room %s but the headset is in room %s; outlines from another "
-                 "room ID do not line up (use --force to apply anyway)" % (a.layout, lay.get("universeID"), uid))
+                 "room ID do not line up (use --force to apply anyway)" % (spec, lay.get("universeID"), uid))
     os.makedirs(BACKUPS, exist_ok=True)
     bk = os.path.join(BACKUPS, "chaperone_info.%s.vrchap" % time.strftime("%Y%m%d-%H%M%S"))
     shutil.copy2(CHAP, bk)
@@ -202,8 +214,31 @@ def cmd_apply(a):
     with open(tmp, "w") as f:
         json.dump(chap, f, indent=3)
     os.replace(tmp, CHAP)
-    print("applied %s to room %s (backup: %s)" % (a.layout, uid, bk))
-    print("let the headset sleep and wake (or run `steamvr restart`) to see it")
+    prune_backups()
+    name = lay.get("name") or spec
+    if not awake:
+        return "%s saved; it loads when the headset wakes" % name
+    try:
+        vr = OpenVR()
+        try:
+            vr.reset_seated_zero_pose()
+            target = outline(lay["universe"]["collision_bounds"])
+            for _ in range(10):  # confirm SteamVR now shows the new outline
+                time.sleep(0.2)
+                live = live_bounds_raw(vr)[1]
+                if len(live) == len(target) and rigid_fit(live, target)[1] < 0.005:
+                    return "switched to %s" % name
+        finally:
+            vr.close()
+    except (RuntimeError, OSError) as e:
+        return "%s saved; hold the Steam button to load it (%s)" % (name, e)
+    return "%s saved; hold the Steam button to load it" % name
+
+
+def prune_backups(keep=50):
+    files = sorted(f for f in os.listdir(BACKUPS) if f.startswith("chaperone_info.2"))
+    for f in files[:-keep]:
+        os.remove(os.path.join(BACKUPS, f))
 
 
 # ---------------------------------------------------------------- geometry
