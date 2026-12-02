@@ -9,4 +9,5 @@ Saved boundary layouts for the Steam Frame.
 
 ## Releases
 - **v1** (2026-12-02): switching works after a Steam-button recenter (or sleep/wake).
+- **v3** (2026-12-02): Rooms tab toggles for floor bounds and seated mode (no camera outside the boundary; auto-off after 15 min off-head or a SteamVR restart).
 - **v2** (2026-12-02): switching is instant from the Rooms tab (seated zero-pose reset; standing origin, floor and dashboard stay put).

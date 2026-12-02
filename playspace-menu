@@ -21,7 +21,9 @@ ICON = os.path.join(STORE, ".menu-icon-v7.png")
 
 W = 1024
 ROW_H = 92
-TOP = 150
+CTRL_Y = 140  # toggle row
+CTRL_H = 70
+TOP = 240
 FOOT = 90
 MAX_ROWS = 7
 
@@ -138,7 +140,8 @@ class Menu:
         self.rows = rows[:MAX_ROWS]
 
     def fingerprint(self):
-        parts = [os.path.getmtime(PS["CHAP"])]
+        seated = os.path.join(STORE, ".seated.json")
+        parts = [os.path.getmtime(PS["CHAP"]), os.path.getmtime(seated) if os.path.exists(seated) else 0]
         for root, dirs, files in os.walk(STORE):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             parts += [(root, os.path.getmtime(root))] + [os.path.getmtime(os.path.join(root, f)) for f in files if f == "layout.json"]
@@ -152,6 +155,15 @@ class Menu:
              '<rect width="%d" height="%d" rx="24" fill="#16202b"/>' % (W, h),
              text(40, 70, "Rooms", 48, weight="bold"),
              text(40, 115, "Tap a layout to switch. Draw new ones with the normal boundary setup.", 24, "#8fa3b8")]
+        seated = PS["seated_state"]().get("on")
+        floor = self.run("floor", "status").endswith("always on")
+        half = (W - 48 - 16) // 2
+        s.append(button(24, CTRL_Y, half, CTRL_H, "Floor bounds: " + ("Always" if floor else "Near only"),
+                        "#24486b" if floor else "#2a3f55",
+                        "#6b7b8c" if seated else "#e8eef5"))
+        s.append(button(24 + half + 16, CTRL_Y, half, CTRL_H,
+                        "Seated mode: " + ("ON – boundary off" if seated else "OFF"),
+                        "#8a5a1a" if seated else "#2a3f55"))
         if not self.rows:
             s.append(text(40, TOP + 55, "No saved layouts yet.", 30, "#8fa3b8"))
         y = TOP
@@ -179,6 +191,8 @@ class Menu:
 
     def hit(self, x, y_gl):
         y = self.h - y_gl  # GL space: origin bottom-left
+        if CTRL_Y <= y <= CTRL_Y + CTRL_H:
+            return ({}, "floor") if x < W // 2 else ({}, "seated")
         i = int((y - TOP) // ROW_H)
         if y < TOP or i >= len(self.rows):
             return None, None
@@ -187,6 +201,17 @@ class Menu:
         if W - 176 <= x <= W - 36:
             return self.rows[i], "delete"
         return self.rows[i], "apply"
+
+    def run(self, *args):
+        # separate process: it opens (and closes) its own SteamVR connection
+        import subprocess
+        out = subprocess.run([os.path.join(HOME, ".local/bin/playspace")] + list(args),
+                             capture_output=True, text=True, timeout=20)
+        return (out.stdout.strip() or out.stderr.strip() or "done").splitlines()[-1]
+
+    def toggle(self, what):
+        msg = self.run(what, "toggle")
+        self.status = (msg[0].upper() + msg[1:])[:80]
 
     def apply(self, r):
         # separate process: it opens (and closes) its own SteamVR connection
@@ -293,7 +318,9 @@ def main():
                 r, what = menu.hit(x, y)
                 if r is None:
                     continue
-                if what == "apply":
+                if what in ("floor", "seated"):
+                    menu.toggle(what)
+                elif what == "apply":
                     menu.apply(r)
                 elif what == "delete":
                     menu.delete(r)

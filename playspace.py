@@ -14,6 +14,8 @@ Usage:
   playspace snapshot <room>          (before drawing a new layout in Valve's setup)
   playspace capture <room>/<new> [--name ...]   (after drawing; keeps all layouts aligned)
   playspace rename <room>/<layout> <room>/<new> [--name ...]
+  playspace seated on|off|toggle|status   (no camera outside the boundary; auto-off after 15 min off-head)
+  playspace floor on|off|toggle|status    (always show floor bounds)
   playspace mark [--clear]          (controller on the floor at a point to cut out)
   playspace cut <room>/<base> <room>/<new> [--name ...] [--margin 0.10]
 """
@@ -163,6 +165,31 @@ class OpenVR:
         # no flat FnTable for _004 in this SteamVR build: call the C++ vtable (OpenVR interfaces have no dtor)
         vtbl = c.cast(c.cast(obj, c.POINTER(c.c_void_p))[0], c.POINTER(c.c_void_p))
         c.CFUNCTYPE(None, c.c_void_p, c.c_int)(vtbl[8])(obj, 0)  # 8 = ResetZeroPose, 0 = Seated
+
+    def _settings(self):
+        c = self.c
+        err = c.c_int(0)
+        obj = self.lib.VR_GetGenericInterface(b"IVRSettings_003", c.byref(err))
+        if not obj or err.value:
+            raise RuntimeError("IVRSettings_003 unavailable (error %d)" % err.value)
+        return obj, c.cast(c.cast(obj, c.POINTER(c.c_void_p))[0], c.POINTER(c.c_void_p))
+
+    def get_bool(self, section, key, default=False):
+        c = self.c
+        obj, vt = self._settings()
+        e = c.c_int(0)
+        v = c.CFUNCTYPE(c.c_bool, c.c_void_p, c.c_char_p, c.c_char_p, c.POINTER(c.c_int))(vt[5])(
+            obj, section.encode(), key.encode(), c.byref(e))
+        return default if e.value else bool(v)
+
+    def set_bool(self, section, key, value):
+        c = self.c
+        obj, vt = self._settings()
+        e = c.c_int(0)
+        c.CFUNCTYPE(None, c.c_void_p, c.c_char_p, c.c_char_p, c.c_bool, c.POINTER(c.c_int))(vt[1])(
+            obj, section.encode(), key.encode(), bool(value), c.byref(e))
+        if e.value:
+            raise RuntimeError("could not set %s/%s (error %d)" % (section, key, e.value))
 
     def close(self):
         self.lib.VR_ShutdownInternal()
@@ -658,7 +685,74 @@ def cmd_rename(a):
     print("renamed to %s (%s)" % (a.new, d["name"]))
 
 
+# ----------------------------------------------------- floor bounds / seated mode
+
+FLOOR = ("collisionBounds", "CollisionBoundsGroundPerimeterOn")  # "Always show floor bounds"
+NO_CHAPERONE = ("steamvr", "disableChaperone")  # stops the camera kicking in outside the boundary
+SEATED = os.path.join(STORE, ".seated.json")
+SEATED_AUTO_OFF = 15 * 60  # headset off this long (or SteamVR restart) ends seated mode
+
+
+def seated_state():
+    try:
+        return json.load(open(SEATED))
+    except (OSError, ValueError):
+        return {"on": False}
+
+
+def set_seated(on, vr=None):
+    """Seated mode on: no camera outside the boundary, always-on floor lines hidden.
+    Off: both back to how they were."""
+    own = vr is None
+    vr = vr or OpenVR()
+    try:
+        st = seated_state()
+        if on and not st.get("on"):
+            prev_floor = vr.get_bool(*FLOOR)
+            vr.set_bool(*NO_CHAPERONE, True)
+            vr.set_bool(*FLOOR, False)
+            st = {"on": True, "prev_floor": prev_floor, "since": time.time()}
+        elif not on and st.get("on"):
+            vr.set_bool(*NO_CHAPERONE, False)
+            vr.set_bool(*FLOOR, st.get("prev_floor", True))
+            st = {"on": False}
+        elif not on and vr.get_bool(*NO_CHAPERONE):  # e.g. left on by hand: make sure it's off
+            vr.set_bool(*NO_CHAPERONE, False)
+        json.dump(st, open(SEATED, "w"))
+        return "seated mode %s" % ("on: no camera outside the boundary" if st["on"] else "off: boundary back to normal")
+    finally:
+        if own:
+            vr.close()
+
+
+def cmd_seated(a):
+    if a.state == "status":
+        print("seated mode", "on" if seated_state().get("on") else "off")
+        return
+    on = (not seated_state().get("on")) if a.state == "toggle" else a.state == "on"
+    print(set_seated(on))
+
+
+def cmd_floor(a):
+    vr = OpenVR()
+    try:
+        cur = vr.get_bool(*FLOOR)
+        if a.state != "status":
+            new = (not cur) if a.state == "toggle" else a.state == "on"
+            if seated_state().get("on"):
+                # remember it for when seated mode ends instead of fighting it now
+                st = seated_state(); st["prev_floor"] = new; json.dump(st, open(SEATED, "w"))
+                print("floor bounds will be %s after seated mode" % ("always on" if new else "near only"))
+                return
+            vr.set_bool(*FLOOR, new)
+            cur = new
+        print("floor bounds", "always on" if cur else "near only")
+    finally:
+        vr.close()
+
+
 WATCHLOG = os.path.join(STORE, ".watch.log")
+SLEEP_MARK = os.path.join(STORE, ".asleep-since")
 
 
 def cmd_auto(a):
@@ -667,7 +761,25 @@ def cmd_auto(a):
         with open(WATCHLOG, "a") as f:
             f.write("%s %s: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), a.event, msg))
     try:
+        if a.event == "sleep":
+            if not os.path.exists(SLEEP_MARK):
+                open(SLEEP_MARK, "w").write(str(time.time()))
+            return
+        if a.event == "boot":
+            for _ in range(12):  # SteamVR may still be starting
+                try:
+                    if seated_state().get("on"):
+                        note("SteamVR started: " + set_seated(False))
+                    break
+                except (RuntimeError, SystemExit, OSError):
+                    time.sleep(5)
+            return
         if a.event == "session":
+            if os.path.exists(SLEEP_MARK):
+                slept = time.time() - float(open(SLEEP_MARK).read() or 0)
+                os.remove(SLEEP_MARK)
+                if slept >= SEATED_AUTO_OFF and seated_state().get("on"):
+                    note("headset was off %d min: %s" % (slept // 60, set_seated(False)))
             time.sleep(3)  # let relocalization settle
             note(take_snapshot())
         elif a.event == "start":
@@ -711,7 +823,9 @@ def main():
     sn = s.add_parser("snapshot"); sn.add_argument("room", nargs="?"); sn.set_defaults(fn=cmd_snapshot)
     cp = s.add_parser("capture"); cp.add_argument("layout", nargs="?"); cp.add_argument("--name"); cp.set_defaults(fn=cmd_capture)
     rn = s.add_parser("rename"); rn.add_argument("layout"); rn.add_argument("new"); rn.add_argument("--name"); rn.set_defaults(fn=cmd_rename)
-    au = s.add_parser("auto"); au.add_argument("event", choices=["session", "start", "accept"]); au.set_defaults(fn=cmd_auto)
+    au = s.add_parser("auto"); au.add_argument("event", choices=["session", "start", "accept", "sleep", "boot"]); au.set_defaults(fn=cmd_auto)
+    se = s.add_parser("seated"); se.add_argument("state", choices=["on", "off", "toggle", "status"]); se.set_defaults(fn=cmd_seated)
+    fl = s.add_parser("floor"); fl.add_argument("state", choices=["on", "off", "toggle", "status"]); fl.set_defaults(fn=cmd_floor)
     a = p.parse_args()
     a.fn(a)
 
