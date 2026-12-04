@@ -1,6 +1,6 @@
 [Unit]
 Description=playspace: keep saved boundary layouts aligned when a boundary is drawn
-PartOf=steamvr.service
+BindsTo=steamvr.service
 After=steamvr.service
 
 [Service]

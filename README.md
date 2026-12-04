@@ -29,7 +29,7 @@ cd frame-playspaces
 The installer copies three scripts to `~/.local/bin` and two systemd *user* services to `~/.config/systemd/user`, enabled to run alongside SteamVR. It touches nothing outside your home folder, and it survives SteamOS updates.
 
 - **Update:** `git pull && ./install.sh`
-- **Install an older version:** `git checkout v2 && ./install.sh`
+- **Install an older version:** `git checkout v4 && ./install.sh`. Versions before v4 have the boot bug described below; don't use them.
 - **Uninstall:** `./install.sh uninstall` (your layouts in `~/playspaces` are kept)
 
 If the Rooms tab icon shows a "?" after the first install, restart SteamVR once.
@@ -78,6 +78,7 @@ These notes were verified on the device; they're useful if something breaks afte
 - **Don't use** `IVRChaperone::ReloadInfo` (it shifts the play space) or `IVRChaperoneSetup` import + `CommitWorkingCopy`. The commit zeroes the standing pose, and the driver saves it, which gives a wrong floor height (fix it with Valve's floor-height adjustment).
 - **Alignment across Valve's room setup:** each setup creates a new universe ID with its own coordinates. The watcher records the boundary in raw tracking coordinates (`GetRawZeroPoseToStandingAbsoluteTrackingPose`) when setup starts. After you accept, it fits the rigid transform between the old and new coordinates and moves every saved layout over. That only works within one tracking session, which is why the headset must stay on while you draw.
 - **Settings** go through `IVRSettings`: `collisionBounds/CollisionBoundsGroundPerimeterOn` (floor bounds) and `steamvr/disableChaperone` (seated mode). Both apply live.
+- **Never let a resident process start SteamVR.** An OpenVR app that connects as an *Overlay* makes `libopenvr` launch `vrserver` if it isn't running. At boot that races the headset's own session, gamescope crash-loops, and the screen stays blank (fixed in v4). The menu waits for `steamvr.service`'s own `vrserver` and connects as a *Background* app, which never launches SteamVR. Both services use `BindsTo=steamvr.service`. If a headset ever boots to a blank screen with this installed, SSH in and run `./install.sh uninstall` or `systemctl --user disable --now playspace-menu playspace-watch`.
 - **Dashboard tab:** an OpenVR dashboard overlay. It can't go into Valve's built-in button group, which is hard-coded.
 
 ## License

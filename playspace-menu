@@ -46,9 +46,27 @@ class VREvent(c.Structure):  # openvr.h: #pragma pack(4) on Linux -> 60 bytes, s
                 ("data", c.c_uint8 * 48)]
 
 
+def steamvr_running():
+    """True once the headset's own SteamVR (steamvr.service) has its vrserver up."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.readlink("/proc/%s/exe" % pid).endswith("/vrserver"):
+                return "steamvr.service" in open("/proc/%s/cgroup" % pid).read()
+        except OSError:
+            continue
+    return False
+
+
 def init():
+    # Never start SteamVR ourselves: an Overlay-type app makes libopenvr launch vrserver if it
+    # isn't running, which at boot races the headset's own session and leaves a blank screen.
+    # So wait for steamvr.service's vrserver, then connect as Background (3), which never launches it.
+    while not steamvr_running():
+        time.sleep(5)
     err = c.c_int(0)
-    lib.VR_InitInternal2(c.byref(err), 2, None)  # 2 = VRApplication_Overlay
+    lib.VR_InitInternal2(c.byref(err), 3, None)  # 3 = VRApplication_Background
     if err.value:
         sys.exit("OpenVR init failed (%d)" % err.value)
     t = lib.VR_GetGenericInterface(b"FnTable:IVROverlay_028", c.byref(err))

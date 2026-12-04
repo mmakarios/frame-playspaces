@@ -1,6 +1,6 @@
 [Unit]
 Description=playspace: Rooms tab in the SteamVR dashboard
-PartOf=steamvr.service
+BindsTo=steamvr.service
 After=steamvr.service
 
 [Service]
